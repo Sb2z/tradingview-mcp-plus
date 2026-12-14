@@ -22,6 +22,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
   checks: read
   statuses: read
 
@@ -37,6 +38,8 @@ jobs:
       - uses: actions/github-script@v7
         env:
           CONTROLES_IGNORES: ""
+          # relancée sur main après une fusion : une fusion faite par ce workflow ne déclenche pas « push »
+          CI_A_RELANCER: "ci.yml"
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -46,6 +49,7 @@ jobs:
             const ok = new Set(['success', 'neutral', 'skipped']);
             const dormir = ms => new Promise(r => setTimeout(r, ms));
 
+            let fusionnees = 0;
             const ouvertes = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
             for (const resume of ouvertes) {
               const n = resume.number;
@@ -92,6 +96,15 @@ jobs:
               try {
                 await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' });
                 motif('fusionnée');
+                fusionnees++;
               } catch (e) { core.warning(`PR ${n} : fusion refusée (${e.message})`); continue; }
               await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` }).catch(e => core.info(`branche gardée : ${e.message}`));
+            }
+            // Une fusion par GITHUB_TOKEN ne lance pas la CI de main ; un workflow_dispatch, si : main reste vérifiée.
+            const ci = process.env.CI_A_RELANCER;
+            if (fusionnees && ci) {
+              const { data: depot } = await github.rest.repos.get({ owner, repo });
+              await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: ci, ref: depot.default_branch })
+                .then(() => core.info(`CI ${ci} relancée sur ${depot.default_branch}`))
+                .catch(e => core.warning(`CI non relancée : ${e.message}`));
             }

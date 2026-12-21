@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [main]
 
+# The CI token only reads: no step writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest

@@ -4,15 +4,18 @@
 # l'étiquette « fusion-manuelle », tous ses contrôles sont passés et elle n'a aucun conflit.
 # Une grosse décision (changement cassant, paiement, envoi, suppression...) reste en brouillon
 # ou porte l'étiquette « fusion-manuelle » : Samuel tranche.
-# Ce fichier ne lit jamais le code de la PR (aucun checkout) : pull_request_target et
-# workflow_run y sont donc sans danger.
+# Ce fichier ne lit jamais le code de la PR (aucun checkout) : workflow_run y est donc sans danger.
+# pull_request, et non pull_request_target : ce dernier échoue au démarrage sur tradingview-mcp-plus.
+# La PR d'un dépôt copié (fork) n'y reçoit qu'un jeton de lecture : elle ne peut rien fusionner.
+# Un travail sauté par son « if » ne coûte aucune minute : après une CI rouge ou celle de main, il n'y a
+# rien à fusionner. La passe quotidienne rattrape le reste.
 name: fusion-auto
 
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-  pull_request_target:
+  pull_request:
     types: [ready_for_review, reopened, unlabeled]
   schedule:
     - cron: "17 5 * * *"
@@ -26,12 +29,19 @@ permissions:
   checks: read
   statuses: read
 
+# Un passage qui sera sauté a son propre groupe : dans la file commune, il prendrait la place d'un passage utile
+# en attente (GitHub n'en garde qu'un), et la PR attendrait le lendemain.
 concurrency:
-  group: fusion-auto
+  group: >-
+    fusion-auto${{ github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion != 'success'
+    || github.event.workflow_run.event != 'pull_request') && format('-saute-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 jobs:
   fusion-auto:
+    if: >-
+      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

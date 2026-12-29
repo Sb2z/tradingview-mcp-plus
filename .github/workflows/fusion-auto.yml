@@ -7,8 +7,10 @@
 # Ce fichier ne lit jamais le code de la PR (aucun checkout) : workflow_run y est donc sans danger.
 # pull_request, et non pull_request_target : ce dernier échoue au démarrage sur tradingview-mcp-plus.
 # La PR d'un dépôt copié (fork) n'y reçoit qu'un jeton de lecture : elle ne peut rien fusionner.
-# Un travail sauté par son « if » ne coûte aucune minute : après une CI rouge ou celle de main, il n'y a
-# rien à fusionner. La passe quotidienne rattrape le reste.
+# Un travail sauté par son « if » ne coûte aucune minute : après une CI rouge, sautée ou celle de main, il n'y a
+# rien à fusionner. La CI part quand la PR passe prête et réveille ce workflow quand elle est verte : il n'écoute
+# donc pas « ready_for_review ». Une PR sans aucun essai vert sur GitHub n'est jamais fusionnée ici (brouillon, ou
+# étiquette « essais-locaux » : c'est fusion_lot.py, de Cortax, qui la fusionne). La passe du lundi rattrape le reste.
 name: fusion-auto
 
 on:
@@ -16,9 +18,9 @@ on:
     workflows: [CI]
     types: [completed]
   pull_request:
-    types: [ready_for_review, reopened, unlabeled]
+    types: [unlabeled]
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -30,25 +32,28 @@ permissions:
   statuses: read
 
 # Un passage qui sera sauté a son propre groupe : dans la file commune, il prendrait la place d'un passage utile
-# en attente (GitHub n'en garde qu'un), et la PR attendrait le lendemain.
+# en attente (GitHub n'en garde qu'un), et la PR attendrait le lundi suivant.
 concurrency:
   group: >-
-    fusion-auto${{ github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion != 'success'
-    || github.event.workflow_run.event != 'pull_request') && format('-saute-{0}', github.run_id) || '' }}
+    fusion-auto${{ (github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion != 'success'
+    || github.event.workflow_run.event != 'pull_request')
+    || github.event_name == 'pull_request' && github.event.label.name != 'fusion-manuelle') && format('-saute-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 jobs:
   fusion-auto:
     if: >-
-      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.event == 'pull_request')
+      (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'pull_request'))
+      && (github.event_name != 'pull_request' || github.event.label.name == 'fusion-manuelle')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/github-script@v7
         env:
           CONTROLES_IGNORES: ""
-          # relancée sur main après une fusion : une fusion faite par ce workflow ne déclenche pas « push »
+          # la CI du dépôt : lue avant de fusionner, et relancée sur main quand la fusion donne autre chose que ce que la CI de la PR a essayé : une fusion
+          # faite par ce workflow ne déclenche pas « push »
           CI_A_RELANCER: "ci.yml"
         with:
           script: |
@@ -59,7 +64,7 @@ jobs:
             const ok = new Set(['success', 'neutral', 'skipped']);
             const dormir = ms => new Promise(r => setTimeout(r, ms));
 
-            let fusionnees = 0;
+            let aRevoir = 0;
             const ouvertes = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
             for (const resume of ouvertes) {
               const n = resume.number;
@@ -85,12 +90,21 @@ jobs:
 
               const sha = resume.head.sha;
               const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
-              const utiles = runs.filter(r => !ignores.has(r.name));
+              // Une même tête peut avoir été essayée deux fois (repassée en brouillon puis prête) : le dernier passage compte.
+              const derniers = new Map();
+              for (const r of runs.sort((a, b) => a.id - b.id)) derniers.set(`${r.app?.slug} ${r.name}`, r);
+              const utiles = [...derniers.values()].filter(r => !ignores.has(r.name));
               if (utiles.length === 0) { motif('aucun contrôle sur la tête, laissée'); continue; }
               const enCours = utiles.filter(r => r.status !== 'completed');
               if (enCours.length) { motif(`contrôles en cours : ${enCours.map(r => r.name).join(', ')}`); continue; }
               const rates = utiles.filter(r => !ok.has(r.conclusion));
               if (rates.length) { motif(`contrôles en échec : ${rates.map(r => r.name).join(', ')}`); continue; }
+              if (!utiles.some(r => r.conclusion === 'success')) { motif('aucun essai vert sur GitHub, laissée'); continue; }
+              // Une CI lancée à la main essaie la branche seule, pas sa fusion avec main : seul compte le dernier passage
+              // de la CI de la PR, entier (un travail qui en attend un autre n'a pas encore de contrôle).
+              const { data: passages } = await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: process.env.CI_A_RELANCER, head_sha: sha, event: 'pull_request', per_page: 100 });
+              const passage = passages.workflow_runs.sort((a, b) => b.id - a.id)[0];
+              if (passage?.status !== 'completed' || passage.conclusion !== 'success') { motif(`CI de la PR : ${passage?.conclusion || passage?.status || 'jamais lancée'}, laissée`); continue; }
               const statut = await github.rest.repos.getCombinedStatusForRef({ owner, repo, ref: sha });
               if (statut.data.total_count > 0 && statut.data.state !== 'success') { motif(`statut ${statut.data.state}`); continue; }
 
@@ -103,16 +117,22 @@ jobs:
               if (pr.head.sha !== sha) { motif('nouvelle tête entre-temps, laissée'); continue; }
               if (pr.mergeable !== true) { motif(`conflit ou état ${pr.mergeable_state}`); continue; }
 
+              let fusion;
               try {
-                await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' });
+                fusion = (await github.rest.pulls.merge({ owner, repo, pull_number: n, sha, merge_method: 'merge' })).data;
                 motif('fusionnée');
-                fusionnees++;
               } catch (e) { core.warning(`PR ${n} : fusion refusée (${e.message})`); continue; }
+              // La PR contenait déjà tout main : le résultat est, au fichier près, ce que sa CI vient d'essayer.
+              const identique = await github.rest.repos.getCommit({ owner, repo, ref: fusion.sha })
+                .then(({ data }) => github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${data.parents[0].sha}...${sha}` }))
+                .then(({ data }) => data.behind_by === 0)
+                .catch(e => { core.warning(`comparaison impossible : ${e.message}`); return false; });
+              if (identique) motif('déjà essayée telle quelle, CI de main inutile'); else aRevoir++;
               await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` }).catch(e => core.info(`branche gardée : ${e.message}`));
             }
             // Une fusion par GITHUB_TOKEN ne lance pas la CI de main ; un workflow_dispatch, si : main reste vérifiée.
             const ci = process.env.CI_A_RELANCER;
-            if (fusionnees && ci) {
+            if (aRevoir && ci) {
               const { data: depot } = await github.rest.repos.get({ owner, repo });
               await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: ci, ref: depot.default_branch })
                 .then(() => core.info(`CI ${ci} relancée sur ${depot.default_branch}`))

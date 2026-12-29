@@ -4,8 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+  # Drafts are not tested: CI starts when the pull request is marked ready.
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # The CI token only reads: no step writes to the repository.
 permissions:
@@ -13,6 +15,11 @@ permissions:
 
 jobs:
   lint-and-test:
+    # Skipped jobs cost nothing: drafts, or pull requests whose full test suite was replayed locally
+    # (label « essais-locaux »).
+    if: >-
+      github.event_name != 'pull_request' || (!github.event.pull_request.draft
+      && !contains(github.event.pull_request.labels.*.name, 'essais-locaux'))
     runs-on: ubuntu-latest
     strategy:
       matrix:

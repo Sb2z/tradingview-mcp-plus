@@ -57,7 +57,7 @@ export async function runBrief({ rules_path } = {}) {
     const currentState = await chart.getState();
     originalSymbol = currentState.symbol;
     originalTimeframe = currentState.resolution;
-  } catch (_) {}
+  } catch {}
 
   const results = [];
 
@@ -92,7 +92,7 @@ export async function runBrief({ rules_path } = {}) {
       await chart.setSymbol({ symbol: originalSymbol });
       if (originalTimeframe)
         await chart.setTimeframe({ timeframe: originalTimeframe });
-    } catch (_) {}
+    } catch {}
   }
 
   return {
